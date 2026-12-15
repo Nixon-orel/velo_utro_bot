@@ -6,20 +6,20 @@ module Bot
       @bot = bot
       @message = message
       @session = session
-      @chat_id = get_chat_id(message)
+      @chat = message.respond_to?(:chat) ? message.chat : message.message.chat
+      @chat_id = @chat.id
       @user = User.find_or_create_from_telegram(message.from) if message.from
     end
     
     protected
     
-    def get_chat_id(message)
-      if message.respond_to?(:chat)
-        message.chat.id
-      elsif message.respond_to?(:message)
-        message.message.chat.id
-      else
-        nil
-      end
+    def public_channel_chat?
+      return false if @chat.type == 'private'
+
+      channel_id = APP_CONFIG.public_channel_id.to_s
+      return true if channel_id == @chat_id.to_s
+
+      @chat.username.present? && channel_id.casecmp?("@#{@chat.username}")
     end
     
     def get_message_id(message)
@@ -180,8 +180,7 @@ module Bot
       message_id ||= get_message_id(@message)
       return unless message_id
       
-      channel_id = APP_CONFIG.public_channel_id
-      if channel_id && @chat_id.to_s == channel_id.to_s
+      if public_channel_chat?
         update_channel_event_message(event, message_id)
         return
       end

@@ -93,8 +93,58 @@ RSpec.describe 'Telegram callback flows' do
     participant = User.find_by!(telegram_id: telegram_author.id.to_s)
     expect(event.participants.reload).to contain_exactly(participant)
     expect(api.edited_messages.count).to eq(1)
+    expect(api.edited_messages.first[:reply_markup].inline_keyboard.flatten.map(&:callback_data))
+      .to eq(["unjoin-#{event.id}"])
     expect(api.callback_answers.first[:text]).to eq(I18n.t('event_joined'))
     expect(api.callback_answers.last).not_to have_key(:text)
+  end
+
+  [
+    ['channel', '@veloutro', 'veloutro'],
+    ['supergroup', '@VeloUtro', 'veloutro'],
+    ['channel', '-100500', nil]
+  ].each do |type, channel_id, username|
+    it "keeps both buttons after joining and leaving in a #{type} configured as #{channel_id}" do
+      use_app_config('PUBLIC_CHANNEL_ID' => channel_id)
+      bot, api = recording_bot
+      router = Bot::UpdateRouter.new(bot)
+      author = create_user(telegram_id: 202)
+      event = create_event(author: author, published: true, channel_message_id: 56)
+      chat = Telegram::Bot::Types::Chat.new({ id: -100_500, type: type, username: username }.compact)
+      message = telegram_message(from: telegram_user(id: 202), chat: chat, message_id: 56)
+
+      %w[join unjoin].each do |action|
+        callback = telegram_callback(from: telegram_author, message: message, data: "#{action}-#{event.id}")
+        expect { router.call(callback) }.to change { api.edited_messages.size }.by(1)
+        edit = api.edited_messages.last
+        expect(edit).to include(chat_id: chat.id, message_id: 56)
+        expect(edit[:reply_markup].inline_keyboard.flatten.map(&:callback_data))
+          .to eq(["join-#{event.id}", "unjoin-#{event.id}"])
+        expect(event.participants.reload.map(&:telegram_id)).to eq(action == 'join' ? ['101'] : [])
+      end
+    end
+  end
+
+  it 'does not use the channel keyboard in a private chat or another group' do
+    bot, api = recording_bot
+    router = Bot::UpdateRouter.new(bot)
+    author = create_user(telegram_id: 202)
+    event = create_event(author: author, published: true, channel_message_id: 56)
+    chats = [
+      Telegram::Bot::Types::Chat.new(id: 101, type: 'private', username: 'veloutro'),
+      Telegram::Bot::Types::Chat.new(id: -100_501, type: 'supergroup', username: 'another_group')
+    ]
+
+    chats.each do |chat|
+      message = telegram_message(from: telegram_author, chat: chat, message_id: 56)
+      %w[join unjoin].each do |action|
+        callback = telegram_callback(from: telegram_author, message: message, data: "#{action}-#{event.id}")
+        router.call(callback)
+        expected = action == 'join' ? "unjoin-#{event.id}" : "join-#{event.id}"
+        expect(api.edited_messages.last[:reply_markup].inline_keyboard.flatten.map(&:callback_data))
+          .to eq([expected])
+      end
+    end
   end
 
   it 'removes a participant through a channel callback' do
