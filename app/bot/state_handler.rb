@@ -15,7 +15,7 @@ module Bot
     end
     
     def save_event_attribute(attribute, value)
-      @session.new_event[attribute] = value
+      @session.new_event = @session.new_event.merge(attribute => value)
     end
     
     def transition_to_state(state)

@@ -8,9 +8,6 @@ RSpec.describe 'Telegram event creation flows' do
   let(:router) { Bot::UpdateRouter.new(bot) }
   let(:telegram_author) { telegram_user(id: 101, first_name: 'Никита', username: 'nixon') }
   let(:private_chat) { telegram_chat(id: telegram_author.id) }
-  let(:callback_message) do
-    telegram_message(from: telegram_author, chat: private_chat, text: 'Choice', message_id: 55)
-  end
 
   before do
     AppClock.source = -> { Time.zone.local(2026, 8, 23, 12, 0) }
@@ -45,6 +42,47 @@ RSpec.describe 'Telegram event creation flows' do
     expect(current_session.state).to be_nil
     expect(api.sent_messages.last[:text]).to eq(I18n.t('event_created'))
     expect(publish_callback_for_last_message).to eq("publish-#{event.id}")
+  end
+
+  it 'rejects a previous type button after completion and during the next creation' do
+    send_text('/create')
+    choose('calendar_day_2026-08-24')
+    send_text('10:30')
+    old_menu = api.last_sent_message
+    choose('🎲 Настолки')
+    send_text('Сквер')
+    send_text('-')
+    expect(current_session.state).to be_nil
+
+    old_choice = telegram_callback(from: telegram_author, message: old_menu, data: '🎲 Настолки', id: 'old')
+    router.call(old_choice)
+    expect(current_session.state).to be_nil
+    expect(api.callback_answers.last).to include(callback_query_id: 'old')
+    send_text('Парк')
+    send_text('-')
+    expect(Event.pluck(:location)).to eq(['Сквер'])
+
+    send_text('/create')
+    choose('calendar_day_2026-08-25')
+    send_text('11:30')
+    router.call(old_choice)
+    expect(current_session.state).to eq('choose_type')
+    expect(current_session.new_event).not_to have_key('type')
+    choose('🎲 Настолки')
+    send_text('Клуб')
+    send_text('-')
+    expect(Event.order(:id).pluck(:location, :time)).to eq([['Сквер', '10:30'], ['Клуб', '11:30']])
+  end
+
+  it 'starts a new draft independently of an interrupted weather edit' do
+    event = create_event(author: create_user(telegram_id: telegram_author.id))
+    card = telegram_message(from: telegram_author, chat: private_chat)
+    router.call(telegram_callback(from: telegram_author, message: card, data: "custom_weather_coords-#{event.id}"))
+    send_text('52.1')
+    expect(current_session.edit_event_id).to eq(event.id)
+    send_text('/create')
+    expect(current_session).to have_attributes(state: 'choose_date', edit_event_id: nil)
+    expect(current_session.new_event).to eq('author_id' => event.author_id)
   end
 
   it 'creates an active event through every persisted state exactly once' do
@@ -225,7 +263,7 @@ RSpec.describe 'Telegram event creation flows' do
   end
 
   def choose(data)
-    router.call(telegram_callback(from: telegram_author, message: callback_message, data: data))
+    router.call(telegram_callback(from: telegram_author, message: api.last_sent_message, data: data))
   end
 
   def current_session

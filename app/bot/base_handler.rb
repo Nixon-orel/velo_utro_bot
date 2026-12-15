@@ -91,7 +91,14 @@ module Bot
       markup = create_keyboard(buttons)
       send_message(text, { reply_markup: markup }.merge(options))
     end
-    
+
+    def send_calendar(state, type, text: nil, event: nil)
+      message_id = Bot::Helpers::Calendar.new.send_to(@bot, @chat_id, text)
+      @session.calendar_type = type
+      @session.edit_event_id = event&.id
+      @session.save_prompt!(state, message_id)
+    end
+
     def send_message(text, options = {})
       default_options = {
         chat_id: @chat_id,
@@ -150,75 +157,29 @@ module Bot
         Event.preload_card_data(events)
         events.each do |event|
           message = Bot::Helpers::Formatter.event_info(event)
-          is_participant = event.has_participant?(@user)
-          
-          buttons = [
-            [
-              create_button(
-                is_participant ? I18n.t('buttons.unjoin') : I18n.t('buttons.join'),
-                is_participant ? "unjoin-#{event.id}" : "join-#{event.id}"
-              )
-            ]
-          ]
-          
-          if @user&.admin?
-            buttons << [
-              create_button(
-                I18n.t('buttons.publish'),
-                "publish-#{event.id}"
-              )
-            ]
-          end
-          
-          markup = create_keyboard(buttons)
-          send_html_message(message, { reply_markup: markup })
+          send_html_message(message, reply_markup: participation_keyboard(event))
         end
       end
     end
-    
+
+    def participation_keyboard(event)
+      action = event.has_participant?(@user) ? 'unjoin' : 'join'
+      buttons = [[create_button(I18n.t("buttons.#{action}"), "#{action}-#{event.id}")]]
+      if @chat.type == 'private' && @user.admin? && !event.published? && Events::Policy.manage?(event: event, actor: @user)
+        buttons << [create_button(I18n.t('buttons.publish'), "publish-#{event.id}")]
+      end
+      create_keyboard(buttons)
+    end
+
     def update_event_message(event, message_id = nil)
       message_id ||= get_message_id(@message)
       return unless message_id
-      
-      if public_channel_chat?
-        update_channel_event_message(event, message_id)
-        return
-      end
-      
+      return update_channel_event_message(event, message_id) if public_channel_chat?
+
       message = Bot::Helpers::Formatter.event_info(event)
-      buttons = []
-      
-      if @chat_id.to_s == @user&.telegram_id
-        is_participant = event.has_participant?(@user)
-        buttons << [
-          create_button(
-            is_participant ? I18n.t('buttons.unjoin') : I18n.t('buttons.join'),
-            is_participant ? "unjoin-#{event.id}" : "join-#{event.id}"
-          )
-        ]
-        
-        if @user&.admin?
-          buttons << [
-            create_button(
-              I18n.t('buttons.publish'),
-              "publish-#{event.id}"
-            )
-          ]
-        end
-      else
-        is_participant = event.has_participant?(@user)
-        buttons << [
-          create_button(
-            is_participant ? I18n.t('buttons.unjoin') : I18n.t('buttons.join'),
-            is_participant ? "unjoin-#{event.id}" : "join-#{event.id}"
-          )
-        ]
-      end
-      
-      markup = create_keyboard(buttons)
-      edit_html_message(message, message_id, { reply_markup: markup })
+      edit_html_message(message, message_id, reply_markup: participation_keyboard(event))
     end
-    
+
     def update_channel_event_message(event, message_id)
       message = Bot::Helpers::Formatter.event_info(event)
       buttons = [

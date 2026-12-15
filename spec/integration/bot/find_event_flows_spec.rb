@@ -85,7 +85,7 @@ RSpec.describe 'Telegram event search flows' do
     router.call(find_date_callback)
     date_callback = telegram_callback(
       from: telegram_searcher,
-      message: callback_message,
+      message: api.last_sent_message,
       data: "calendar_day_#{today}",
       id: 'callback-2'
     )
@@ -94,6 +94,28 @@ RSpec.describe 'Telegram event search flows' do
     expect(displayed_event_ids).to eq([current.id])
     expect(all_text).not_to include('Прошедшее по дате')
     expect(api.callback_answers.last).to eq(callback_query_id: date_callback.id)
+  end
+
+  it 'offers an admin publication only on their own draft in search and after participation changes' do
+    use_app_config('ADMIN_IDS' => [telegram_searcher.id.to_s])
+    admin = create_user(telegram_id: telegram_searcher.id)
+    own = create_event(author: admin, date: tomorrow, time: '09:00', published: false)
+    other = create_event(author: author, date: tomorrow, time: '10:00', published: false)
+    live = create_event(author: admin, date: tomorrow, time: '11:00', published: true)
+
+    search('find_all')
+
+    [own, other, live].zip(api.sent_messages.last(3)).each do |event, message|
+      publish = event == own ? ["publish-#{event.id}"] : []
+      actions = message[:reply_markup].inline_keyboard.flatten.map(&:callback_data)
+      expect(actions).to eq(["join-#{event.id}", *publish])
+      router.call(telegram_callback(from: telegram_searcher, message: callback_message, data: actions.first))
+      expect(api.edited_messages.last[:reply_markup].inline_keyboard.flatten.map(&:callback_data))
+        .to eq(["unjoin-#{event.id}", *publish])
+    end
+    router.call(telegram_callback(from: telegram_searcher, message: callback_message, data: "publish-#{other.id}"))
+    expect(api.callback_answers.last).to include(text: I18n.t('not_author'), show_alert: true)
+    expect(other.reload).not_to be_published
   end
 
   it 'returns the period-specific empty result message' do

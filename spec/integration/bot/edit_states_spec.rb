@@ -326,6 +326,22 @@ RSpec.describe 'Telegram event editing states' do
     )
   end
 
+  it 'rejects calendar callback data sent as text, including dates outside the allowed period' do
+    AppClock.source = -> { Time.zone.local(2026, 8, 23, 12, 0) }
+    author = create_user(telegram_id: telegram_author.id)
+    event = create_event(author: author, date: Date.new(2026, 8, 24), published: true, channel_message_id: 42)
+    router.call(callback("edit_date-#{event.id}"))
+    calendar = api.last_sent_message
+    %w[calendar_2020-03-01 calendar_2099-01-01 calendar_2026-08-25].each do |text|
+      router.call(text_message(text))
+      expect(api.sent_messages.last[:text]).to eq(I18n.t('invalid_input'))
+      expect(event.reload.date).to eq(Date.new(2026, 8, 24))
+      expect(api.edited_messages).to be_empty
+    end
+    router.call(telegram_callback(from: telegram_author, message: calendar, data: 'calendar_day_2026-08-25'))
+    expect(event.reload.date).to eq(Date.new(2026, 8, 25))
+  end
+
   def edit_session(event, state)
     session = Session.load(telegram_author.id.to_s)
     session.state = state

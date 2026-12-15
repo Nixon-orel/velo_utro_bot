@@ -23,6 +23,21 @@ RSpec.describe Bot::UpdateRouter do
     )
   end
 
+  it 'keeps the subscription and event ownership when a user changes name and removes their handle' do
+    router.call(telegram_message(from: user, chat: private_chat, text: '/subscribe'))
+    author = User.find_by!(telegram_id: user.id.to_s)
+    expect(author.nickname).to eq('nixon')
+    event = create_event(author: author, date: AppClock.today + 1)
+    renamed = telegram_user(id: user.id, first_name: 'Николай')
+
+    router.call(telegram_message(from: renamed, chat: private_chat, text: '/help'))
+
+    expect(author.reload).to have_attributes(username: 'Николай', nickname: nil, subscribed_to_notifications: true)
+    expect(event.reload.author.display_name).to eq('Николай')
+    router.call(telegram_message(from: renamed, chat: private_chat, text: '/unsubscribe'))
+    expect(author.reload).not_to be_subscribed_to_notifications
+  end
+
   it 'loads authors and participants in bulk without mixing up event cards' do
     use_app_config('ADMIN_IDS' => [])
     viewer = create_user(telegram_id: user.id, username: user.first_name, nickname: user.username)
@@ -64,6 +79,24 @@ RSpec.describe Bot::UpdateRouter do
       .to eq('https://t.me/TestVeloutroBot?start=create')
   end
 
+  it 'ignores group management buttons while the author is editing the event in private' do
+    author = create_user(telegram_id: user.id)
+    event = create_event(author: author, date: AppClock.today + 1, location: 'Сквер')
+    private_card = telegram_message(from: user, chat: private_chat)
+    router.call(telegram_callback(from: user, message: private_card, data: "edit_location-#{event.id}"))
+    group_card = telegram_message(from: user, chat: telegram_chat(id: -100_500, type: 'supergroup'))
+
+    sql = capture_sql do
+      router.call(telegram_callback(from: user, message: group_card, data: "delete-#{event.id}", id: 'group'))
+    end
+
+    expect(sql).to be_empty
+    expect(event.reload.location).to eq('Сквер')
+    router.call(telegram_message(from: user, chat: private_chat, text: 'Набережная'))
+    expect(event.reload.location).to eq('Набережная')
+    expect(Session.find_by!(user_id: user.id.to_s)).to have_attributes(state: nil, edit_event_id: nil)
+  end
+
   it 'routes a private subscribe command and keeps repeat delivery idempotent' do
     message = telegram_message(from: user, chat: private_chat, text: '/subscribe@TestVeloutroBot')
 
@@ -101,6 +134,27 @@ RSpec.describe Bot::UpdateRouter do
         text: 'Для использования команд бота перейдите в личные сообщения с @TestVeloutroBot'
       )
     )
+  end
+
+  it 'uses the actual Telegram client response to redirect a group command without BOT_USERNAME' do
+    use_app_config('BOT_USERNAME' => nil)
+    group = telegram_chat(id: -100_500, type: 'supergroup')
+    telegram = Telegram::Bot::Api.new('test-token', url: 'https://telegram.test')
+    profile = { id: 123, is_bot: true, first_name: 'Велоутро', username: 'ExampleVeloBot' }
+    get_me = stub_request(:post, 'https://telegram.test/bottest-token/getMe')
+      .to_return(status: 200, body: { ok: true, result: profile }.to_json)
+    sent = []
+    stub_request(:post, 'https://telegram.test/bottest-token/sendMessage').to_return do |request|
+      sent << URI.decode_www_form(request.body).to_h
+      reply = { message_id: 12, date: 1_777_030_400, chat: group.to_h, text: 'Перейдите в личку' }
+      { status: 200, body: { ok: true, result: reply }.to_json }
+    end
+
+    real_router = Bot::UpdateRouter.new(Struct.new(:api).new(telegram))
+    real_router.call(telegram_message(from: user, chat: group, text: '/create'))
+
+    expect(get_me).to have_been_requested.once
+    expect(sent).to contain_exactly(include('chat_id' => group.id.to_s, 'text' => include('@ExampleVeloBot')))
   end
 
   it 'ignores a message without a sender' do
@@ -202,6 +256,7 @@ RSpec.describe Bot::UpdateRouter do
     session = Session.load(user.id.to_s)
     session.new_event = { 'date' => '2026-08-24', 'time' => '09:30' }
     session.state = 'choose_type'
+    session['prompt_message_id'] = 10
     session.save!
     callback_message = telegram_message(from: user, chat: private_chat, text: 'Choose type')
     callback = telegram_callback(

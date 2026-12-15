@@ -286,7 +286,9 @@ module Bot
 
         def update_weather(event, update_type, expected_starts_at = nil, scheduled_job = nil)
           return :completed unless event.latitude && event.longitude
+          return :completed if update_type == '2h' && @notifier.final_forecast_prepared?(event)
 
+          revision = event.weather_schedule_revision
           coordinates = "#{event.latitude},#{event.longitude}"
           new_weather = WeatherService.fetch_weather_for_event(coordinates, event.date, event.time)
           new_weather ||= WeatherService.get_fallback_weather(event)
@@ -301,10 +303,11 @@ module Bot
             return :retry
           end
 
-          event.reload
-          return :stale unless current_weather_job?(event, update_type, expected_starts_at, scheduled_job)
+          prepared_update = event.with_lock do
+            return :stale unless event.weather_schedule_revision == revision &&
+                                 current_weather_job?(event, update_type, expected_starts_at, scheduled_job)
+            return :completed if update_type == '2h' && @notifier.final_forecast_prepared?(event)
 
-          prepared_update = Event.transaction do
             old_weather = event.weather
             event.update_weather_data(new_weather)
             @notifier.prepare_update(

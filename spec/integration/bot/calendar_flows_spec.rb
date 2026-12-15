@@ -21,7 +21,7 @@ RSpec.describe 'Telegram calendar flows' do
     router.call(telegram_message(from: telegram_author, chat: private_chat, text: '/create'))
     callback = telegram_callback(
       from: telegram_author,
-      message: callback_message,
+      message: api.last_sent_message,
       data: 'calendar_day_2026-08-24'
     )
 
@@ -41,7 +41,7 @@ RSpec.describe 'Telegram calendar flows' do
     router.call(find_callback)
     date_callback = telegram_callback(
       from: telegram_author,
-      message: callback_message,
+      message: api.last_sent_message,
       data: 'calendar_day_2026-08-24',
       id: 'callback-2'
     )
@@ -51,6 +51,45 @@ RSpec.describe 'Telegram calendar flows' do
     expect(api.sent_messages.map { |payload| payload[:text] }).to include(I18n.t('buttons.find_date') + ':')
     expect(api.sent_messages.last[:text]).to include(event.event_type, 'Парк Победы')
     expect(Session.find_by!(user_id: telegram_author.id.to_s).state).to eq('find_events_on_date')
+  end
+
+  %w[find_date edit_date].each do |source|
+    it "ignores a previous #{source} calendar without losing the current date edit" do
+      author = create_user(telegram_id: telegram_author.id)
+      first = create_event(author: author, date: Date.new(2026, 8, 23))
+      event = create_event(author: author, date: Date.new(2026, 8, 24), published: true, channel_message_id: 781)
+      previous = source == 'find_date' ? source : "edit_date-#{first.id}"
+      router.call(telegram_callback(from: telegram_author, message: callback_message, data: previous))
+      old_calendar = api.last_sent_message
+      router.call(telegram_callback(from: telegram_author, message: callback_message, data: "edit_date-#{event.id}"))
+      current_calendar = api.last_sent_message
+      api.sent_messages.clear
+
+      %w[calendar_month_2026_9 calendar_day_2026-08-27].each do |action|
+        router.call(telegram_callback(from: telegram_author, message: old_calendar, data: action, id: action))
+        expect(api.callback_answers.last).to include(callback_query_id: action)
+      end
+
+      expect(api.edited_reply_markups).to be_empty
+      expect(api.edited_messages).to be_empty
+      expect(api.sent_messages).to be_empty
+      expect(first.reload.date).to eq(Date.new(2026, 8, 23))
+      expect(event.reload.date).to eq(Date.new(2026, 8, 24))
+      router.call(telegram_callback(from: telegram_author, message: current_calendar, data: 'calendar_day_2026-08-26'))
+      expect(event.reload.date).to eq(Date.new(2026, 8, 26))
+      expect(api.edited_messages.last).to include(chat_id: '@veloutro', message_id: 781)
+    end
+  end
+
+  it 'requires a fresh calendar for a legacy edit session with no message id' do
+    event = create_event(author: create_user(telegram_id: telegram_author.id), date: Date.new(2026, 8, 24))
+    session = Session.load(telegram_author.id.to_s)
+    session.state = 'edit_date'
+    session.edit_event_id = event.id
+    session.save!
+    router.call(telegram_callback(from: telegram_author, message: callback_message, data: 'calendar_day_2026-08-28'))
+    expect(event.reload.date).to eq(Date.new(2026, 8, 24))
+    expect(api.callback_answers.last[:text]).not_to be_empty
   end
 
   it 'updates the date and notifies participants and the channel' do
@@ -65,6 +104,7 @@ RSpec.describe 'Telegram calendar flows' do
     event.participants << participant
     session = Session.load(telegram_author.id.to_s)
     session.state = 'edit_date'
+    session['prompt_message_id'] = callback_message.message_id
     session.edit_event_id = event.id
     session.save!
     callback = telegram_callback(
@@ -105,6 +145,7 @@ RSpec.describe 'Telegram calendar flows' do
     event.participants << participant
     session = Session.load(telegram_author.id.to_s)
     session.state = 'edit_date'
+    session['prompt_message_id'] = callback_message.message_id
     session.edit_event_id = event.id
     session.save!
     callback = telegram_callback(
@@ -125,6 +166,7 @@ RSpec.describe 'Telegram calendar flows' do
   it 'resets a date-edit state whose event no longer exists' do
     session = Session.load(telegram_author.id.to_s)
     session.state = 'edit_date'
+    session['prompt_message_id'] = callback_message.message_id
     session.edit_event_id = 999_999
     session.save!
     callback = telegram_callback(
@@ -151,6 +193,7 @@ RSpec.describe 'Telegram calendar flows' do
     )
     session = Session.load(telegram_author.id.to_s)
     session.state = 'edit_date'
+    session['prompt_message_id'] = callback_message.message_id
     session.edit_event_id = event.id
     session.save!
     callback = telegram_callback(

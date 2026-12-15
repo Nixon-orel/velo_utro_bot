@@ -5,17 +5,22 @@ module Bot
         longitude = @message.text.strip
         
         if valid_longitude?(longitude)
+          latitude = @session.new_event['latitude']
+          unless latitude.is_a?(Numeric) && latitude.between?(-90, 90)
+            transition_to_state('enter_weather_latitude')
+            send_message(I18n.t('enter_weather_latitude'))
+            return
+          end
+
           if @session.edit_event_id
             event = Event.find_by(id: @session.edit_event_id)
             unless event
               send_message(I18n.t('invalid_input'))
               return
             end
-            latitude = @session.new_event ? @session.new_event['latitude'] : event.latitude
             update_existing_event_weather(event, latitude, longitude.to_f)
           else
             save_event_attribute('longitude', longitude.to_f)
-            latitude = @session.new_event['latitude']
             coordinates = "#{latitude},#{longitude}"
             city_name = I18n.t('custom_coordinates')
             fetch_weather_and_save(coordinates, city_name)
@@ -114,6 +119,7 @@ module Bot
           Bot::Helpers::WeatherScheduler.cancel_for(event.id)
         end
         
+        @session.edit_event_id = nil
         transition_to_state(nil)
         
         message = Bot::Helpers::Formatter.event_info(event)

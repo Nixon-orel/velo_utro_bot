@@ -174,6 +174,36 @@ RSpec.describe Bot::Helpers::Scheduler do
     expect(described_class.status[:last_announcement_at]).to eq(AppClock.utc_now)
   end
 
+  it 'announces each ride with its own author and riders up to the exact 24-hour boundary' do
+    use_app_config(
+      'DAILY_ANNOUNCEMENT_ENABLED' => true,
+      'DAILY_ANNOUNCEMENT_TIME' => '18:30',
+      'MONTHLY_STATS_DAY' => nil,
+      'PUBLIC_CHANNEL_ID' => '@veloutro'
+    )
+    AppClock.source = -> { Time.zone.local(2026, 8, 23, 12, 0) }
+    maria = create_user(telegram_id: 301, username: 'Мария')
+    oleg = create_user(telegram_id: 302, username: 'Олег')
+    tomorrow = AppClock.today + 1
+    late = create_event(author: oleg, date: tomorrow, time: '12:00', location: 'Мост', published: true)
+    early = create_event(author: maria, date: AppClock.today, time: '17:00', location: 'Парк', published: true)
+    early.participants << oleg
+    late.participants << maria
+    create_event(author: maria, date: tomorrow, time: '11:59', location: 'Черновик', published: false)
+    create_event(author: oleg, date: tomorrow, time: '12:01', location: 'За пределами суток', published: true)
+    bot, api = recording_bot
+    described_class.start(bot)
+
+    expect(described_class.send(:send_daily_announcement, bot)).to be(true)
+
+    expect(api.sent_messages.map { |message| message[:text] }).to match([
+      I18n.t('daily_announcement_header'),
+      include('Парк', 'Автор: Мария', 'Участники: Олег'),
+      include('Мост', 'Автор: Олег', 'Участники: Мария')
+    ])
+    expect(api.sent_messages).to all(include(chat_id: '@veloutro'))
+  end
+
   it 'retries only the undelivered part of a daily announcement' do
     use_app_config(
       'DAILY_ANNOUNCEMENT_ENABLED' => true,

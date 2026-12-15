@@ -51,10 +51,9 @@ module Bot
       nil
     end
 
-    def prepare_event_edit(event, state, calendar_type: nil)
+    def prepare_event_edit(event, state)
       @session.edit_event_id = event.id
       @session.state = state
-      @session.calendar_type = calendar_type if calendar_type
       @session.save_session
     end
   end

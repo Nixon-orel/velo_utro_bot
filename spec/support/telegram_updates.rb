@@ -1,5 +1,6 @@
 class RecordingTelegramApi
-  attr_reader :sent_messages, :edited_messages, :edited_reply_markups, :callback_answers, :deleted_messages
+  attr_reader :sent_messages, :edited_messages, :edited_reply_markups, :callback_answers, :deleted_messages,
+              :last_sent_message
 
   def initialize(send_errors: [], edit_errors: [])
     @sent_messages = []
@@ -16,13 +17,14 @@ class RecordingTelegramApi
     @sent_messages << payload
     raise @send_errors.shift unless @send_errors.empty?
 
-    response_message(payload)
+    @last_sent_message = response_message(payload)
   end
 
   def edit_message_text(attributes = nil, **keywords)
     payload = normalize_payload(attributes, keywords)
     @edited_messages << payload
-    raise @edit_errors.shift unless @edit_errors.empty?
+    error = @edit_errors.shift
+    raise error if error
 
     response_message(payload)
   end
@@ -43,15 +45,7 @@ class RecordingTelegramApi
   end
 
   def get_me
-    {
-      'ok' => true,
-      'result' => {
-        'id' => 999,
-        'is_bot' => true,
-        'first_name' => 'Velo Utro',
-        'username' => 'TestVeloutroBot'
-      }
-    }
+    Telegram::Bot::Types::User.new(id: 999, is_bot: true, first_name: 'Velo Utro', username: 'TestVeloutroBot')
   end
 
   private
@@ -62,12 +56,16 @@ class RecordingTelegramApi
 
   def response_message(payload)
     chat_id = payload[:chat_id].is_a?(Integer) ? payload[:chat_id] : -100_123
-    Telegram::Bot::Types::Message.new(
+    attributes = {
       message_id: payload[:message_id] || @sent_messages.count + @edited_messages.count,
       date: 1_777_030_400,
       chat: Telegram::Bot::Types::Chat.new(id: chat_id, type: 'private'),
       text: payload[:text].to_s
-    )
+    }
+    if payload[:reply_markup].is_a?(Telegram::Bot::Types::InlineKeyboardMarkup)
+      attributes[:reply_markup] = payload[:reply_markup]
+    end
+    Telegram::Bot::Types::Message.new(attributes)
   end
 end
 

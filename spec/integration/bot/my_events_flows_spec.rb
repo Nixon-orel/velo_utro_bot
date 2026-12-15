@@ -76,6 +76,27 @@ RSpec.describe 'Telegram my events flows' do
     expect(all_text).not_to include('Уже началось', 'Без участия', own_event.location)
   end
 
+  it 'refreshes the participant list after leaving one of two rides' do
+    first = create_event(author: create_user(telegram_id: 202), date: today, time: '13:00', location: 'Парк')
+    second = create_event(author: create_user(telegram_id: 303), date: today, time: '16:00', location: 'Стадион')
+    first.participants << user
+    second.participants << [user, create_user(telegram_id: 404, nickname: 'guest')]
+    select_section('imparticipant')
+    expect(displayed_event_actions).to eq([["unjoin-#{first.id}"], ["unjoin-#{second.id}"]])
+    card = api.sent_messages.find { |payload| payload[:text].include?('Парк') }
+    expect(card[:text]).not_to include('@guest')
+    message = telegram_message(from: telegram_user(id: 999), chat: private_chat, text: card[:text])
+    action = card[:reply_markup].inline_keyboard.dig(0, 0).callback_data
+
+    router.call(telegram_callback(from: telegram_user_record, message: message, data: action, id: 'leave'))
+    select_section('imparticipant')
+
+    expect(first.participants.reload).to be_empty
+    expect(displayed_event_actions).to eq([["unjoin-#{second.id}"]])
+    expect(all_text).to include('Стадион', '@guest', '@nixon')
+    expect(all_text).not_to include('Парк')
+  end
+
   it 'answers the section callback and removes the category message for an empty result' do
     select_section('imauthor')
 

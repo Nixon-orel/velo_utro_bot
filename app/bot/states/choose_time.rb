@@ -10,12 +10,9 @@ module Bot
         end
         
         save_event_attribute('time', time.strip)
-        transition_to_state('choose_type')
-        
-        buttons = create_event_type_buttons
-        markup = create_keyboard(buttons)
-        
-        send_message(I18n.t('choose_type'), { reply_markup: markup })
+        markup = create_keyboard(create_event_type_buttons)
+        prompt = send_message(I18n.t('choose_type'), { reply_markup: markup })
+        @session.save_prompt!('choose_type', prompt.message_id)
       end
     end
   end

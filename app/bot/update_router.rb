@@ -53,7 +53,7 @@ module Bot
           reply_markup: markup
         )
       else
-        username = @bot.api.get_me['result']['username']
+        username = @bot.api.get_me.username
         @bot.api.send_message(
           chat_id: message.chat.id,
           text: "Для использования команд бота перейдите в личные сообщения с @#{username}"
@@ -86,6 +86,8 @@ module Bot
     end
 
     def handle_calendar_callback(callback, session)
+      return unless current_prompt?(callback, session, %w[choose_date edit_date find_events_on_date])
+
       result = Bot::Helpers::Calendar.new.handle_callback(@bot, callback)
       return unless result
 
@@ -173,11 +175,21 @@ module Bot
         return
       end
 
+      return unless current_prompt?(callback, session, %w[choose_type])
+
       session.new_event['type'] = event_type
       session.state = 'choose_location'
       session.save_session
 
+      @bot.api.answer_callback_query(callback_query_id: callback.id)
       send_html(callback.message.chat.id, I18n.t('choose_location'))
+    end
+
+    def current_prompt?(callback, session, states)
+      return true if states.include?(session.state) && session['prompt_message_id'] == callback.message.message_id
+
+      @bot.api.answer_callback_query(callback_query_id: callback.id, text: I18n.t('expired_choice'))
+      false
     end
 
     def send_html(chat_id, text)

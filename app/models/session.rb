@@ -20,8 +20,15 @@ class Session < ActiveRecord::Base
   
   def state=(value)
     self['state'] = value
+    self['prompt_message_id'] = nil if self['prompt_message_id']
   end
-  
+
+  def save_prompt!(state, message_id)
+    self.state = state
+    self['prompt_message_id'] = message_id
+    save!
+  end
+
   def new_event
     self['new_event'] || {}
   end

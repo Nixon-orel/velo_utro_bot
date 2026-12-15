@@ -1,3 +1,4 @@
+require 'cgi'
 require 'digest'
 require 'json'
 
@@ -22,21 +23,19 @@ module Bot
         end
 
         def delivery_context_key(event, delivery_key)
-          content = case delivery_key
-          when '2h_channel'
-            [
-              event.event_type,
-              event.formatted_date,
-              event.formatted_time,
-              event.location,
-              event.weather_updated_at&.iso8601
-            ]
-          else
-            Bot::Helpers::Formatter.event_info(event) if delivery_key.start_with?(CHANNEL_REFRESH_PREFIX)
+          if delivery_key == '2h_channel'
+            return forecast_context_key(event, event.location).call(event.weather_updated_at)
           end
-          return context_key(event) unless content
+          return context_key(event) unless delivery_key.start_with?(CHANNEL_REFRESH_PREFIX)
 
+          content = Bot::Helpers::Formatter.event_info(event)
           Digest::SHA256.hexdigest(JSON.generate([context_key(event), content]))
+        end
+
+        def forecast_context_key(event, location)
+          schedule = context_key(event)
+          content = [event.event_type, event.formatted_date, event.formatted_time, location]
+          ->(time) { Digest::SHA256.hexdigest(JSON.generate([schedule, [*content, time&.iso8601]])) }
         end
 
         def delivery_current?(delivery)
@@ -78,6 +77,21 @@ module Bot
         finalize_processed_deliveries(deliveries)
         reconcile_delivered_stages
         deliveries
+      end
+
+      def final_forecast_prepared?(event)
+        deliveries = event.notification_deliveries.where(notification_type: 'weather.2h_channel')
+        # A delivered stage belongs to the schedule. Unsent payloads must still match the current event.
+        return true if deliveries.where(status: 'delivered').where(
+          'idempotency_key LIKE ?', final_forecast_prefix(event) + '%'
+        ).exists?
+
+        context = self.class.delivery_context_key(event, '2h_channel')
+        return true if deliveries.where(context_key: context).where.not(status: 'cancelled').exists?
+        return true if legacy_forecast_delivered?(event, deliveries)
+
+        event.weather_schedule_revision.zero? && event.weather_alerts_sent.to_h.key?('2h_channel') &&
+          !deliveries.exists?
       end
 
       def prepare_update(event, update_type, old_weather: nil, new_weather:)
@@ -189,7 +203,7 @@ module Bot
       def prepare_channel_weather_forecast(event, weather_data)
         require_relative '../../services/weather_recommendations'
         return PreparedUpdate.new(deliveries: []) unless event.published?
-        return PreparedUpdate.new(deliveries: []) if notification_delivered?(event, '2h_channel')
+        return PreparedUpdate.new(deliveries: []) if final_forecast_prepared?(event)
         
         channel_id = APP_CONFIG.public_channel_id
         return PreparedUpdate.new(deliveries: []) unless channel_id
@@ -362,6 +376,32 @@ module Bot
         )
       end
 
+      def final_forecast_prefix(event)
+        "weather:#{event.id}:final:#{self.class.context_key(event)}:"
+      end
+
+      def legacy_forecast_delivered?(event, deliveries)
+        # Old keys hashed the location together with the schedule. Only trust a full digest match.
+        legacy = deliveries.where(status: 'delivered').where.not('idempotency_key LIKE ?', "weather:#{event.id}:final:%")
+        legacy.any? do |delivery|
+          location = delivery.payload['text'].to_s[/^📍 (.*?)\n\n🌤️ /m, 1]
+          next false unless location
+
+          legacy_forecast_matches?(event, delivery, CGI.unescapeHTML(location))
+        end
+      end
+
+      def legacy_forecast_matches?(event, delivery, location)
+        key_at = self.class.forecast_context_key(event, location)
+        return true if key_at.call(event.weather_updated_at) == delivery.context_key
+
+        # A manual refresh can replace the original timestamp. Its second was between the
+        # old 2h job's start and the outbox insert, not necessarily the insert's second.
+        first = (event.starts_at - 2.hours).to_i
+        last = [delivery.created_at, event.starts_at].min.to_i
+        last.downto(first).any? { |second| key_at.call(Time.at(second).utc) == delivery.context_key }
+      end
+
       def delivery_attributes(
         event:,
         delivery_key:,
@@ -372,12 +412,13 @@ module Bot
         operation: 'send_message'
       )
         context_key = self.class.delivery_context_key(event, delivery_key)
+        prefix = delivery_key == '2h_channel' ? final_forecast_prefix(event) : "weather:#{event.id}:"
         {
           event: event,
           recipient: recipient,
           notification_type: "#{WEATHER_NOTIFICATION_PREFIX}#{delivery_key}",
           context_key: context_key,
-          idempotency_key: "weather:#{event.id}:#{context_key}:#{delivery_key}:#{recipient_key}",
+          idempotency_key: "#{prefix}#{context_key}:#{delivery_key}:#{recipient_key}",
           operation: operation,
           chat_id: chat_id,
           payload: payload

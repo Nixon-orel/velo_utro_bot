@@ -38,8 +38,7 @@ module Bot
         send_notification(channel_id, notification)
       end
 
-      def refresh_channel_event(event)
-        channel_id = APP_CONFIG.public_channel_id
+      def refresh_channel_event(event, channel_id: APP_CONFIG.public_channel_id)
         return if channel_id.to_s.empty?
         return unless event.published && event.channel_message_id
 
@@ -51,6 +50,9 @@ module Bot
           reply_markup: channel_participation_markup(event)
         )
       rescue => e
+        return if e.is_a?(Telegram::Bot::Exceptions::ResponseError) && e.error_code == 400 &&
+                  e.data['description'].to_s.include?('message is not modified')
+
         AppLogger.error(
           'Bot::Helpers::Notifier',
           'Failed to refresh channel event message',

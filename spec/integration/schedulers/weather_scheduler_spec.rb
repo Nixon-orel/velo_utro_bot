@@ -2,6 +2,7 @@ require 'integration_helper'
 require 'active_support/testing/time_helpers'
 require 'tmpdir'
 require_relative '../../../app/bot/update_router'
+require_relative '../../../app/services/event_weather_service'
 
 RSpec.describe Bot::Helpers::WeatherScheduler do
   include ActiveSupport::Testing::TimeHelpers
@@ -489,6 +490,181 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
       include(chat_id: '@veloutro', text: include('Финальный прогноз погоды'))
     )
     expect(event.reload.weather_alerts_sent).to have_key('2h_channel')
+  end
+
+  describe 'recovery of the final forecast' do
+    let(:event) do
+      create_event(author: create_user(telegram_id: 1), date: AppClock.today, time: '13:00', published: true,
+                   latitude: 52.1, longitude: 36.2, weather_data: weather_snapshot(temp: 15))
+    end
+    let(:deliveries) { NotificationDelivery.where(event: event, notification_type: 'weather.2h_channel') }
+
+    before do
+      travel_to(Time.zone.local(2026, 8, 26, 11, 0, 15))
+      @forecast = stub_request(:get, 'https://api.weatherapi.com/v1/forecast.json')
+                  .with(query: hash_including('key' => 'test-weather-key'))
+                  .to_return(status: 200, body: weather_response.to_json)
+    end
+
+    def run_final_job(bot)
+      key = [event.id, '2h']
+      expect(described_class.start(bot)).to be(true)
+      described_class.instance_variable_get(:@jobs)[key]&.call
+      described_class.stop
+    end
+
+    it 'does not repeat a delivered forecast when restarting inside the recovery window' do
+      bot, api = recording_bot
+      run_final_job(bot)
+      expect(deliveries.pluck(:status)).to eq(['delivered'])
+      expect(api.sent_messages).to contain_exactly(include(chat_id: '@veloutro', text: include('Ясно, 20°C')))
+      travel_to(Time.zone.local(2026, 8, 26, 11, 15, 15))
+      run_final_job(bot)
+
+      expect(api.sent_messages.size).to eq(1)
+      expect(deliveries.pluck(:status)).to eq(['delivered'])
+      expect(@forecast).to have_been_requested.once
+    end
+
+    it 'resumes the original delivery with its due time and attempt count intact' do
+      bot, api = recording_bot(send_errors: [Faraday::TimeoutError.new('offline')])
+      run_final_job(bot)
+      delivery = deliveries.sole
+      expect(delivery).to have_attributes(status: 'pending', attempts: 1)
+      travel_to(delivery.next_attempt_at - 1.second)
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(1)
+      expect(deliveries.sole).to have_attributes(id: delivery.id, status: 'pending', attempts: 1)
+      travel_to(delivery.next_attempt_at + 1.second)
+      run_final_job(bot)
+      expect(deliveries.sole).to have_attributes(id: delivery.id, status: 'delivered', attempts: 2)
+      expect(api.sent_messages.size).to eq(2)
+      expect(@forecast).to have_been_requested.once
+    end
+
+    it 'recognizes a successful delivery with the previous idempotency key' do
+      bot, api = recording_bot
+      run_final_job(bot)
+      delivery = deliveries.sole
+      delivery.update!(idempotency_key: "weather:#{event.id}:#{delivery.context_key}:2h_channel:channel:@veloutro")
+      travel_to(Time.zone.local(2026, 8, 26, 11, 16))
+      run_final_job(bot)
+
+      expect(deliveries.sole.id).to eq(delivery.id)
+      expect(api.sent_messages.size).to eq(1)
+      expect(@forecast).to have_been_requested.once
+    end
+
+    it 'recognizes a legacy delivery after a location change but not a schedule change' do
+      bot, api = recording_bot
+      event.update!(location: 'Парк «Мир» & Дом', latitude: 51.9)
+      run_final_job(bot)
+      delivery = deliveries.sole
+      recorded_at = event.reload.weather_updated_at + 1.second
+      delivery.update!(idempotency_key: "weather:#{event.id}:#{delivery.context_key}:2h_channel:channel:@veloutro",
+                       created_at: recorded_at, delivered_at: recorded_at, finalized_at: recorded_at)
+      event.reload.update!(location: 'У музея')
+      travel_to(Time.zone.local(2026, 8, 26, 11, 15))
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(1)
+      expect(@forecast).to have_been_requested.once
+
+      result = EventWeatherService.update_event_weather(
+        event: event, actor: event.author, coordinates: '51.9,36.2', city_name: 'Орёл'
+      )
+      expect(result).to be_success
+      expect(event.reload.weather_updated_at).to eq(AppClock.now)
+      run_final_job(bot)
+      expect(deliveries.sole.id).to eq(delivery.id)
+      expect(api.sent_messages.size).to eq(1)
+      expect(@forecast).to have_been_requested.twice
+
+      event.update!(latitude: 52.3)
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(2)
+      expect(api.sent_messages.last[:text]).to include('У музея')
+      expect(deliveries.pluck(:status)).to eq(%w[delivered delivered])
+
+      event.reload.update!(latitude: 51.9)
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(3)
+      expect(deliveries.where(status: 'delivered').count).to eq(3)
+    end
+
+    it 'does not reset an exhausted delivery on restart' do
+      bot, api = recording_bot(send_errors: Array.new(5) { Faraday::TimeoutError.new('offline') })
+      run_final_job(bot)
+      delivery = deliveries.sole
+      4.times do
+        travel_to(delivery.reload.next_attempt_at)
+        run_final_job(bot)
+      end
+      expect(delivery.reload).to have_attributes(attempts: 5, status: 'failed')
+      travel_to(AppClock.now + 1.minute)
+      run_final_job(bot)
+      expect(deliveries.sole.id).to eq(delivery.id)
+      expect(api.sent_messages.size).to eq(5)
+      expect(@forecast).to have_been_requested.once
+    end
+
+    it 'discards a late response if the coordinates change while fetching the forecast' do
+      bot, api = recording_bot
+      stub_request(:get, %r{https://api.weatherapi.com/v1/forecast.json}).to_return do
+        event.update!(latitude: 51, longitude: 34, weather_data: weather_snapshot(temp: 9))
+        { status: 200, body: weather_response.to_json }
+      end
+      run_final_job(bot)
+
+      expect(event.reload).to have_attributes(latitude: 51, longitude: 34, weather_data: include('temp_c' => 9))
+      expect(deliveries).to be_empty
+      expect(api.sent_messages).to be_empty
+    end
+
+    it 'uses one delivery when two workers finish the weather lookup together', :concurrent do
+      bot, api = recording_bot
+      event_id = event.id
+      expect(described_class.start(bot)).to be(true)
+      ready = Queue.new
+      release = Queue.new
+      stub_request(:get, %r{https://api.weatherapi.com/v1/forecast.json}).to_return do
+        ready << true
+        queue_pop(release)
+        { status: 200, body: weather_response.to_json }
+      end
+      workers = 2.times.map do
+        Thread.new do
+          ActiveRecord::Base.connection_pool.with_connection do
+            described_class.send(:run_update, event_id, '2h')
+          end
+        end
+      end
+      begin
+        2.times { queue_pop(ready) }
+      ensure
+        2.times { release << true }
+        join_threads(workers)
+      end
+
+      expect(workers.map(&:value)).to eq(%i[completed completed])
+      expect(deliveries.pluck(:status)).to eq(['delivered'])
+      expect(event.reload.weather_history.size).to eq(1)
+      expect(api.sent_messages.size).to eq(1)
+    end
+
+    it 'distinguishes editing the location from scheduling a new start' do
+      bot, api = recording_bot
+      run_final_job(bot)
+      event.reload.update!(location: 'Новый парк')
+      travel_to(Time.zone.local(2026, 8, 26, 11, 10))
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(1)
+      event.update!(time: '13:15')
+      travel_to(Time.zone.local(2026, 8, 26, 11, 16))
+      run_final_job(bot)
+      expect(api.sent_messages.size).to eq(2)
+      expect(api.sent_messages.last[:text]).to include('13:15', 'Новый парк')
+      expect(deliveries.pluck(:status)).to eq(%w[delivered delivered])
+    end
   end
 
   it 'updates persisted weather and notifies users after a critical 24h change' do

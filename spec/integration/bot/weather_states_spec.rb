@@ -178,6 +178,42 @@ RSpec.describe 'Telegram weather states and callbacks' do
     expect(api.sent_messages.last[:text]).to eq(I18n.t('enter_weather_latitude'))
   end
 
+  it 'keeps both coordinates from a fresh edit session even if no forecast is available' do
+    event = create_event(author: create_user(telegram_id: telegram_author.id), latitude: 52.92, longitude: 36.1)
+    queries = []
+    stub_request(:get, %r{https://api.weatherapi.com/v1/forecast.json}).to_return do |request|
+      queries << request.uri.query_values.fetch('q')
+      { status: 404, body: '{"error":"not found"}' }
+    end
+
+    router.call(callback("change_weather_city-#{event.id}"))
+    router.call(callback("custom_weather_coords-#{event.id}", id: 'coords'))
+    router.call(text_message('52.1'))
+    router.call(text_message('36.2'))
+
+    expect(queries).to eq(['52.1,36.2'])
+    expect(event.reload).to have_attributes(latitude: BigDecimal('52.1'), longitude: BigDecimal('36.2'))
+    expect(Session.find_by!(user_id: telegram_author.id.to_s)).to have_attributes(state: nil, edit_event_id: nil)
+  end
+
+  it 'asks for a missing latitude again before editing coordinates in an old session' do
+    event = create_event(author: create_user(telegram_id: telegram_author.id), latitude: 52, longitude: 36)
+    session = Session.load(telegram_author.id.to_s)
+    session.state = 'enter_weather_longitude'
+    session.edit_event_id = event.id
+    session.save!
+    stub_request(:get, %r{https://api.weatherapi.com/v1/forecast.json}).to_return(status: 404)
+
+    router.call(text_message('36.2'))
+
+    expect(a_request(:any, /weatherapi/)).not_to have_been_made
+    expect(event.reload).to have_attributes(latitude: 52, longitude: 36)
+    expect(session.reload).to have_attributes(state: 'enter_weather_latitude', edit_event_id: event.id)
+    router.call(text_message('0'))
+    router.call(text_message('-12.5'))
+    expect(event.reload).to have_attributes(latitude: 0, longitude: BigDecimal('-12.5'))
+  end
+
   it 'updates an edited event for text choice 1 without creating from stale session data' do
     author = create_user(telegram_id: telegram_author.id)
     event = create_event(author: author, weather_city: 'Старый город')
