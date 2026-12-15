@@ -231,6 +231,7 @@ module Bot
             ]
           end
 
+          Event.preload_card_data(events)
           [{ key: 'header', text: I18n.t('daily_announcement_header') }] +
             events.map do |event|
               {

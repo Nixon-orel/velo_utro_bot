@@ -1,12 +1,16 @@
 require 'integration_helper'
+require 'active_support/testing/time_helpers'
 require 'tmpdir'
 require_relative '../../../app/bot/update_router'
 
 RSpec.describe Bot::Helpers::WeatherScheduler do
+  include ActiveSupport::Testing::TimeHelpers
+
   around do |example|
     Dir.mktmpdir('velo-utro-weather-scheduler-spec') do |directory|
       @temp_directory = directory
-      example.run
+      # Rufus checks Time.now when deciding whether to discard a job in the past.
+      travel_to(Time.utc(2026, 8, 22, 9, 0)) { example.run }
     end
   end
 
@@ -19,7 +23,6 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
       'WEATHER_API_KEY' => 'test-weather-key',
       'PUBLIC_CHANNEL_ID' => '@veloutro'
     )
-    AppClock.source = -> { Time.utc(2026, 8, 22, 9, 0) }
   end
 
   after do
@@ -60,7 +63,7 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'restores a recently missed weather stage after restart' do
-    AppClock.source = -> { Time.zone.local(2026, 8, 26, 11, 30) }
+    travel_to(Time.zone.local(2026, 8, 26, 11, 30))
     author = create_user(telegram_id: 1)
     event = create_event(
       author: author,
@@ -189,7 +192,6 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'delivers due weather notifications restored from the outbox on startup' do
-    AppClock.source = -> { Time.utc(2026, 8, 22, 9, 0) }
     author = create_user(telegram_id: 1)
     event = create_event(author: author, published: true)
     NotificationDelivery.create!(
@@ -374,7 +376,7 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'rolls back weather changes when the matching notification cannot enter the outbox' do
-    AppClock.source = -> { Time.zone.local(2026, 8, 25, 9, 0) }
+    travel_to(Time.zone.local(2026, 8, 25, 9, 0))
     author = create_user(telegram_id: 1)
     event = create_event(
       author: author,
@@ -405,7 +407,7 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'retries the weather stage when neither WeatherAPI nor stored history has data' do
-    AppClock.source = -> { Time.zone.local(2026, 8, 25, 9, 0) }
+    travel_to(Time.zone.local(2026, 8, 25, 9, 0))
     author = create_user(telegram_id: 1)
     event = create_event(
       author: author,
@@ -431,7 +433,7 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'stops retrying a weather stage after the configured attempt limit' do
-    AppClock.source = -> { Time.zone.local(2026, 8, 25, 9, 0) }
+    travel_to(Time.zone.local(2026, 8, 25, 9, 0))
     author = create_user(telegram_id: 1)
     event = create_event(
       author: author,
@@ -463,7 +465,7 @@ RSpec.describe Bot::Helpers::WeatherScheduler do
   end
 
   it 'publishes a two-hour forecast through the scheduler' do
-    AppClock.source = -> { Time.utc(2026, 8, 26, 8, 0) }
+    travel_to(Time.utc(2026, 8, 26, 8, 0))
     author = create_user(telegram_id: 1)
     event = create_event(
       author: author,

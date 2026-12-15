@@ -73,6 +73,14 @@ class Event < ActiveRecord::Base
     select_upcoming(from_date_through(now.to_date, ends_at.to_date), now: now)
       .take_while { |event| event.starts_at <= ends_at }
   end
+
+  def self.preload_card_data(events)
+    return if events.size < 2
+
+    ActiveRecord::Associations::Preloader.new(
+      records: events, associations: [:author, :participants]
+    ).call
+  end
   
   def self.tomorrow
     on_date(AppClock.today + 1.day)

@@ -4,8 +4,7 @@ module Bot
       def execute
         return unless ensure_private_chat
         
-        user = User.find_or_create_from_telegram(@message.from)
-        unless user.admin?
+        unless @user.admin?
           send_message(I18n.t('admin_only'))
           return
         end

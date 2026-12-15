@@ -10,6 +10,7 @@ module Bot
         delete_message
         return send_message(I18n.t('no_events')) if events.empty?
 
+        Event.preload_card_data(events)
         events.each do |event|
           buttons = [
             [create_button(I18n.t('buttons.edit'), "edit-#{event.id}")],

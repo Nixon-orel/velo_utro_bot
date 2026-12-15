@@ -14,7 +14,7 @@ class User < ActiveRecord::Base
     username = telegram_user.first_name.presence || "Пользователь"
     nickname = telegram_user.username
 
-    user = create_or_find_by!(telegram_id: telegram_id) do |new_user|
+    user = find_or_create_by!(telegram_id: telegram_id) do |new_user|
       new_user.username = username
       new_user.nickname = nickname
     end

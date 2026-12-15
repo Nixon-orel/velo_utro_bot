@@ -19,28 +19,22 @@ module Bot
 
     def handle_message(message)
       return unless message.from
+      return handle_command(message) if message.text&.start_with?('/')
+      return unless private_chat?(message.chat)
 
       session = Session.load(message.from.id.to_s)
-
-      if message.text&.start_with?('/')
-        handle_command(message, session)
-      elsif session.state
-        return unless private_chat?(message.chat)
-
+      if session.state
         Bot::States.process(session.state, @bot, message, session)
-      elsif private_chat?(message.chat)
+      else
         @bot.api.send_message(chat_id: message.chat.id, text: I18n.t('unknown_command'))
       end
     end
 
-    def handle_command(message, session)
+    def handle_command(message)
       command = message.text.split(' ').first[1..].split('@').first
+      return redirect_command_to_private_chat(message, command) unless private_chat?(message.chat)
 
-      if private_chat?(message.chat)
-        Bot::Commands.execute(command, @bot, message, session)
-      else
-        redirect_command_to_private_chat(message, command)
-      end
+      Bot::Commands.execute(command, @bot, message, Session.load(message.from.id.to_s))
     end
 
     def redirect_command_to_private_chat(message, command)

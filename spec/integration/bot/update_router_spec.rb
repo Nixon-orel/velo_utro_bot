@@ -9,12 +9,68 @@ RSpec.describe Bot::UpdateRouter do
   let(:user) { telegram_user(id: 101, first_name: 'Никита', username: 'nixon') }
   let(:private_chat) { telegram_chat(id: 101) }
 
+  it 'reads a returning user once without trying to recreate the profile' do
+    use_app_config('ADMIN_IDS' => [])
+    router.call(telegram_message(from: user, chat: private_chat, text: '/start'))
+
+    %w[/help /menu /start /scheduler_status /unsubscribe].each do |command|
+      sql = capture_sql { router.call(telegram_message(from: user, chat: private_chat, text: command)) }
+      expect(sql.grep(/"users"/)).to contain_exactly(/\ASELECT /)
+    end
+
+    expect(api.sent_messages.map { |payload| payload[:text] }).to eq(
+      %w[start help menu start admin_only not_subscribed].map { |key| I18n.t(key) }
+    )
+  end
+
+  it 'loads authors and participants in bulk without mixing up event cards' do
+    use_app_config('ADMIN_IDS' => [])
+    viewer = create_user(telegram_id: user.id, username: user.first_name, nickname: user.username)
+    Session.load(user.id.to_s)
+    author = create_user(telegram_id: 202, username: 'Мария')
+    guest = create_user(telegram_id: 303, username: 'Олег')
+    events = Array.new(10) do |index|
+      event = create_event(author: index.even? ? author : guest, date: AppClock.today + index + 1)
+      event.participants << (index.even? ? viewer : author)
+      event
+    end
+    message = telegram_message(from: user, chat: private_chat, text: 'Search')
+    callback = telegram_callback(from: user, message: message, data: 'find_all')
+
+    queries = capture_sql { router.call(callback) }
+
+    cards = api.sent_messages.drop(1)
+    expect(cards.size).to eq(events.size)
+    cards.each_with_index do |card, index|
+      action, organizer, rider = index.even? ? %w[unjoin Мария @nixon] : %w[join Олег Мария]
+      expect(card[:text]).to include("Автор: #{organizer}", "Участники: #{rider}")
+      expect(card[:reply_markup].inline_keyboard.flatten.map(&:callback_data))
+        .to eq(["#{action}-#{events[index].id}"])
+    end
+    # Session and viewer, then events, authors, memberships and participants.
+    expect(queries.grep(/\ASELECT /).size).to be <= 6
+  end
+
+  it 'skips database access for group conversations and command redirects' do
+    chat = telegram_chat(id: -100_500, type: 'supergroup')
+    sql = capture_sql do
+      router.call(telegram_message(from: user, chat: chat, text: 'Привет'))
+      router.call(telegram_message(from: user, chat: chat, text: '/create@TestVeloutroBot'))
+    end
+
+    expect(sql).to be_empty
+    expect(api.sent_messages.size).to eq(1)
+    expect(api.sent_messages.first[:reply_markup].inline_keyboard.dig(0, 0).url)
+      .to eq('https://t.me/TestVeloutroBot?start=create')
+  end
+
   it 'routes a private subscribe command and keeps repeat delivery idempotent' do
     message = telegram_message(from: user, chat: private_chat, text: '/subscribe@TestVeloutroBot')
 
     router.call(message)
-    router.call(message)
+    sql = capture_sql { router.call(message) }
 
+    expect(sql.grep(/"users"/)).to contain_exactly(/\ASELECT /)
     expect(User.find_by!(telegram_id: '101')).to be_subscribed_to_notifications
     expect(api.sent_messages.map { |payload| payload[:text] }).to eq(
       [I18n.t('subscribed_successfully'), I18n.t('already_subscribed')]
@@ -134,6 +190,12 @@ RSpec.describe Bot::UpdateRouter do
     expect(session.reload.state).to eq('choose_time')
     expect(session.new_event['time']).to be_nil
     expect(api.sent_messages).to be_empty
+
+    router.call(telegram_message(from: user, chat: group_chat, text: '/start'))
+    router.call(telegram_message(from: user, chat: private_chat, text: '10:15'))
+
+    expect(session.reload.state).to eq('choose_type')
+    expect(session.new_event['time']).to eq('10:15')
   end
 
   it 'stores a supported event type callback and advances the session' do
@@ -193,7 +255,8 @@ RSpec.describe Bot::UpdateRouter do
     author = create_user(telegram_id: 202)
     event = create_event(author: author)
     channel = telegram_chat(id: -100_500, type: 'channel')
-    callback_message = telegram_message(from: user, chat: channel, text: 'Event', message_id: 55)
+    sender = telegram_user(id: 202)
+    callback_message = telegram_message(from: sender, chat: channel, text: 'Event', message_id: 55)
     callback = telegram_callback(from: user, message: callback_message, data: "join-#{event.id}")
 
     expect do
@@ -201,6 +264,7 @@ RSpec.describe Bot::UpdateRouter do
     end.not_to change(Session, :count)
 
     participant = User.find_by!(telegram_id: user.id.to_s)
+    expect(participant).to have_attributes(username: 'Никита', nickname: 'nixon')
     expect(event.participants.reload).to contain_exactly(participant)
     expect(api.callback_answers.last).to include(
       callback_query_id: callback.id,
@@ -220,5 +284,17 @@ RSpec.describe Bot::UpdateRouter do
       text: I18n.t('invalid_input'),
       show_alert: true
     )
+  end
+
+  private
+
+  def capture_sql
+    queries = []
+    subscriber = lambda do |*args|
+      payload = args.last
+      queries << payload[:sql] unless payload[:cached] || payload[:name] == 'SCHEMA'
+    end
+    ActiveSupport::Notifications.subscribed(subscriber, 'sql.active_record') { yield }
+    queries
   end
 end

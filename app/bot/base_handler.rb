@@ -7,7 +7,7 @@ module Bot
       @message = message
       @session = session
       @chat_id = get_chat_id(message)
-      @user = get_user(message)
+      @user = User.find_or_create_from_telegram(message.from) if message.from
     end
     
     protected
@@ -30,30 +30,6 @@ module Bot
       else
         nil
       end
-    end
-    
-    def get_user(message)
-      user_data = extract_user_data(message)
-      return nil unless user_data
-      
-      User.find_or_create_from_telegram(OpenStruct.new(user_data))
-    end
-    
-    def extract_user_data(message)
-      from_obj = get_from_object(message)
-      return nil unless from_obj&.respond_to?(:id)
-      
-      {
-        id: from_obj.id.to_s,
-        first_name: from_obj.respond_to?(:first_name) ? from_obj.first_name : nil,
-        username: from_obj.respond_to?(:username) ? from_obj.username : nil
-      }
-    end
-    
-    def get_from_object(message)
-      return message.from if message.respond_to?(:from)
-      return message.message.from if message.respond_to?(:message) && message.message&.respond_to?(:from)
-      nil
     end
     
     def create_button(text, callback_data)
@@ -170,7 +146,8 @@ module Bot
         send_message(no_events_message)
       else
         send_message("#{title}:")
-        
+
+        Event.preload_card_data(events)
         events.each do |event|
           message = Bot::Helpers::Formatter.event_info(event)
           is_participant = event.has_participant?(@user)
